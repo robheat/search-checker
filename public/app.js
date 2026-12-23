@@ -110,7 +110,7 @@
 
   async function loadStatus() {
     const data = await api('/api/status');
-    state.status = data.settings;
+    state.status = { ...data.settings, credentialsError: data.credentialsError };
     const plan = new Map((data.settings.planCountries || []).map((c) => [c.code, c.count]));
     state.countries = data.countries.map((c) => ({ ...c, count: plan.get(c.code) }));
     for (const [code, count] of plan) {
@@ -123,7 +123,7 @@
     renderLanguageOptions();
     renderChips();
     $('#setupBanner').hidden = data.settings.configured;
-    if (!data.settings.configured) setConn('warn', 'Not connected', 'Add your Webshare credentials');
+    if (!data.settings.configured) setConn('warn', 'Not connected', data.credentialsError || 'Add your Webshare credentials');
     return data;
   }
 
@@ -657,6 +657,8 @@
         h('span', { text: fmtMs(job.totalMs) }),
         h('span', { text: `${fmtBytes(job.bytes)} via proxy`, title: 'Approximate residential bandwidth used' })
       );
+    } else if (job.status === 'error' && job.bytes) {
+      meta.replaceChildren(h('span', { text: `${fmtBytes(job.bytes)} via proxy`, title: 'Approximate residential bandwidth used' }));
     } else meta.replaceChildren();
 
     // Alerts
@@ -904,8 +906,10 @@
     renderLog(job);
     renderNetwork();
     renderConsole();
-    $('#textBody').textContent = '';
-    $('#sourceBody').textContent = '';
+    for (const el of [$('#textBody'), $('#sourceBody')]) {
+      el.textContent = '';
+      delete el.dataset.loaded; // so the tab loads again, even for the same view
+    }
     $('#textSearch').value = '';
     $('#textMatches').textContent = '';
     $('#downloadText').href = `/api/jobs/${job.id}/page.txt?download=1`;
@@ -972,7 +976,10 @@
             ['IP mode', job.options.ipMode === 'sticky' ? `Sticky (session ${r.session})` : 'Rotating'],
             ['Attempts', `${r.attempts} of ${job.maxAttempts || r.attempts}`],
             ['Timing', `${fmtMs(r.timings.navigationMs)} to first load · ${fmtMs(r.timings.totalMs)} total`],
-            ['Bandwidth', `${fmtBytes(r.bytes)} · ${r.requests} requests${r.failedRequests ? ` · ${r.failedRequests} failed` : ''}`],
+            [
+              'Bandwidth',
+              `${fmtBytes(r.bytes)}${job.attempt > 1 ? ` across ${job.attempt} attempts` : ''} · ${r.requests} requests${job.attempt > 1 ? ' in the attempt shown' : ''}${r.failedRequests ? ` · ${r.failedRequests} failed` : ''}`,
+            ],
           ])
         )
       );
@@ -1062,9 +1069,11 @@
     const v = state.viewer;
     if (!v.job || !v.job.result) return '';
     if (v[kind] != null) return v[kind];
-    const res = await fetch(`/api/jobs/${v.job.id}/${kind === 'text' ? 'page.txt' : 'page.html'}`);
-    v[kind] = res.ok ? await res.text() : '';
-    return v[kind];
+    const job = v.job;
+    const res = await fetch(`/api/jobs/${job.id}/${kind === 'text' ? 'page.txt' : 'page.html'}`);
+    const content = res.ok ? await res.text() : '';
+    if (v.job === job) v[kind] = content; // the user may have moved to another view meanwhile
+    return content;
   }
 
   async function selectTab(tab) {
@@ -1078,6 +1087,7 @@
       if (!body.dataset.loaded || body.dataset.loaded !== job.id) {
         body.textContent = 'Loading…';
         const t = await loadFileText('text');
+        if (state.viewer.job !== job) return;
         body.dataset.loaded = job.id;
         highlightText();
         if (!t) body.replaceChildren(h('div', { class: 'empty-pane', text: 'The page has no visible text.' }));
@@ -1089,6 +1099,7 @@
       if (body.dataset.loaded !== job.id) {
         body.textContent = 'Loading…';
         const html = await loadFileText('html');
+        if (state.viewer.job !== job) return;
         body.textContent = html;
         body.dataset.loaded = job.id;
         $('#sourceInfo').textContent = `${fmtBytes(new Blob([html]).size)} · rendered DOM after JavaScript`;
@@ -1195,7 +1206,7 @@
   }
   $$('[data-auth]').forEach((b) => b.addEventListener('click', () => setAuthMode(b.dataset.auth)));
 
-  function openSettings() {
+  function openSettingsFields() {
     const s = state.status || {};
     const f = sform.elements;
     f.apiKey.value = '';
@@ -1217,7 +1228,13 @@
     $('#disconnectBtn').hidden = !s.configured;
     $('#testBtn').hidden = !s.configured;
     $('#testResult').hidden = true;
+    $('#useEnvBtn').hidden = !s.envLoginIgnored;
+    if (s.credentialsError) showTest('err', `✕ ${s.credentialsError}`);
     renderUsernamePreview();
+  }
+  function openSettings() {
+    openSettingsFields();
+    const f = sform.elements;
     dialog.showModal();
     setTimeout(() => (authMode === 'apikey' ? f.apiKey : f.username).focus(), 30);
   }
@@ -1339,12 +1356,24 @@
   });
 
   $('#disconnectBtn').addEventListener('click', async () => {
-    if (!confirm('Remove the saved Webshare credentials from this app?')) return;
+    if (!confirm('Disconnect from Webshare? Saved credentials are removed, and any login in .env is no longer used.')) return;
     await api('/api/settings', { method: 'POST', body: { clear: true } });
     sessionCache('conn', null);
     await loadStatus();
     dialog.close();
     toast('Disconnected');
+  });
+
+  $('#useEnvBtn').addEventListener('click', async () => {
+    try {
+      await api('/api/settings', { method: 'POST', body: { useEnvLogin: true } });
+      sessionCache('conn', null);
+      await loadStatus();
+      openSettingsFields();
+      if (state.status.configured) await runTest();
+    } catch (err) {
+      showTest('err', `✕ ${err.message}`);
+    }
   });
 
   // ------------------------------------------------------------------

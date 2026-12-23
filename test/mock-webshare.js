@@ -9,6 +9,8 @@
  *      site.test/        -> a normal page with an image, script and a console error
  *      blocked.test/     -> Cloudflare-style challenge page
  *      flaky.test/       -> drops the first two connections, works afterwards
+ *      shop.test/        -> a healthy page that embeds a bot-protection widget
+ *      slow.test/        -> takes 20 s to answer
  *      redirect.test/    -> 302 to site.test/landing
  */
 const http = require('http');
@@ -16,6 +18,7 @@ const net = require('net');
 
 function startMockWebshare({ password = 'secret' } = {}) {
   const usernames = [];
+  const hosts = [];
   let flakyHits = 0;
   let ipCounter = 10;
 
@@ -29,6 +32,7 @@ function startMockWebshare({ password = 'secret' } = {}) {
   const PIXEL = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000' + '1f15c4890000000d49444154789c6300010000050001' + '0d0a2db40000000049454e44ae426082', 'hex');
 
   function site(host, url, username, res) {
+    hosts.push(host);
     const country = (username.match(/-([A-Z]{2})(?:-|$)/) || [])[1] || 'NL';
     if (host === 'ip.test') {
       ipCounter++;
@@ -38,6 +42,16 @@ function startMockWebshare({ password = 'secret' } = {}) {
     if (host === 'blocked.test') {
       res.writeHead(403, { 'Content-Type': 'text/html' });
       return res.end('<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing blocked.test</body></html>');
+    }
+    if (host === 'shop.test') {
+      const widget = url === '/datadome' ? '<script src="/pixel.png?js.datadome.co"></script>' : '<div class="cf-turnstile"></div>';
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end(`<html><head><title>Shoe Shop</title></head><body><h1>Shoes</h1>${'<p>Great running shoe, in stock.</p>'.repeat(100)}${widget}</body></html>`);
+    }
+    if (host === 'slow.test') {
+      const timer = setTimeout(() => res.end('finally'), 20000);
+      res.on('close', () => clearTimeout(timer));
+      return;
     }
     if (host === 'redirect.test') {
       res.writeHead(302, { Location: 'http://site.test/landing' });
@@ -131,6 +145,7 @@ function startMockWebshare({ password = 'secret' } = {}) {
         resolve({
           port: server.address().port,
           usernames,
+          hosts,
           close: () => Promise.all([new Promise((r) => server.close(r)), new Promise((r) => sites.close(r))]),
         });
       });

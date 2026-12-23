@@ -137,19 +137,48 @@ function classifyError(err) {
 // ---------------------------------------------------------------------------
 // Block / challenge detection
 // ---------------------------------------------------------------------------
-const BLOCK_PATTERNS = [
+// Only ever seen on an actual block page.
+const BLOCK_PAGE_PATTERNS = [
   [/google\.[a-z.]+\/sorry\//i, 'url', 'Google “unusual traffic” CAPTCHA'],
   [/our systems have detected unusual traffic/i, 'text', 'Google “unusual traffic” CAPTCHA'],
   [/^just a moment\.\.\.$/i, 'title', 'Cloudflare browser challenge'],
   [/attention required! \| cloudflare/i, 'title', 'Cloudflare block page'],
-  [/checking your browser before accessing|verify you are human|cf-turnstile|challenges\.cloudflare\.com/i, 'html', 'Cloudflare challenge'],
-  [/px-captcha|perimeterx|press & hold/i, 'html', 'PerimeterX / HUMAN bot challenge'],
-  [/captcha-delivery\.com|datadome/i, 'html', 'DataDome bot challenge'],
   [/^access denied$/i, 'title', 'Access denied (likely Akamai/WAF)'],
   [/you don't have permission to access .* on this server/i, 'text', 'Access denied (likely Akamai/WAF)'],
-  [/www\.google\.com\/recaptcha\/|hcaptcha\.com\/captcha/i, 'html', 'CAPTCHA on page'],
-  [/request unsuccessful\. incapsula|_incapsula_resource/i, 'html', 'Imperva/Incapsula block'],
 ];
+
+// Bot-protection scripts and widgets. Plenty of healthy pages embed these, so on their own
+// they mean nothing: they only name the vendor once the page itself looks like a block.
+const VENDOR_PATTERNS = [
+  [/checking your browser before accessing|verify you are human|cf-turnstile|challenges\.cloudflare\.com/i, 'Cloudflare challenge'],
+  [/px-captcha|perimeterx|press (?:&amp;|&|and) hold/i, 'PerimeterX / HUMAN bot challenge'],
+  [/captcha-delivery\.com|datadome/i, 'DataDome bot challenge'],
+  [/request unsuccessful\. incapsula|_incapsula_resource/i, 'Imperva/Incapsula block'],
+  [/www\.google\.com\/recaptcha\/|hcaptcha\.com\/captcha/i, 'CAPTCHA on page'],
+];
+
+const BLOCK_STATUSES = new Set([403, 429, 503]);
+const SPARSE_TEXT = 300; // characters of visible text; challenge pages have next to none
+
+/** Decide whether a loaded page is a block/challenge page. Pure, so it can be unit-tested. */
+function classifyBlock({ url = '', title = '', text = '', html = '', hasForm = false }, status) {
+  const fields = { url, title: title.trim(), text };
+  for (const [re, field, reason] of BLOCK_PAGE_PATTERNS) {
+    if (re.test(fields[field])) return { reason, status };
+  }
+  // Some vendors serve the challenge with HTTP 200: a near-empty page. A short page with
+  // its own input fields is more likely a login or search page with a CAPTCHA widget.
+  const sparse = text.trim().length < SPARSE_TEXT && !hasForm;
+  if (BLOCK_STATUSES.has(status) || sparse) {
+    for (const [re, reason] of VENDOR_PATTERNS) {
+      if (re.test(html)) return { reason, status };
+    }
+  }
+  if ((status === 403 || status === 429) && text.length < 2000) {
+    return { reason: status === 429 ? 'Rate limited (HTTP 429)' : 'Forbidden (HTTP 403)', status };
+  }
+  return null;
+}
 
 async function detectBlock(page, status) {
   const snapshot = await page
@@ -158,20 +187,12 @@ async function detectBlock(page, status) {
       title: document.title || '',
       text: (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 4000),
       html: document.documentElement ? document.documentElement.outerHTML.slice(0, 60000) : '',
+      hasForm: Boolean(
+        document.querySelector('input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="search"], input[type="tel"], textarea:not([name$="captcha-response"])')
+      ),
     }))
     .catch(() => null);
-  if (!snapshot) return null;
-  for (const [re, field, reason] of BLOCK_PATTERNS) {
-    if (re.test(snapshot[field] || '')) {
-      // Recaptcha embedded on a normal content page is common — only flag when the page is small.
-      if (reason === 'CAPTCHA on page' && snapshot.text.length > 1500) continue;
-      return { reason, status };
-    }
-  }
-  if ((status === 403 || status === 429) && snapshot.text.length < 2000) {
-    return { reason: status === 429 ? 'Rate limited (HTTP 429)' : 'Forbidden (HTTP 403)', status };
-  }
-  return null;
+  return snapshot ? classifyBlock(snapshot, status) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +426,9 @@ async function runAttempt(job, attempt, dir) {
       htmlLength: html.length,
     };
   } finally {
+    // Failed and blocked attempts cost bandwidth too, so count every attempt.
+    await Promise.race([Promise.allSettled(sizePromises), new Promise((r) => setTimeout(r, 1000))]);
+    job.bytesUsed += bytes;
     await context.close().catch(() => {});
   }
 }
@@ -451,6 +475,7 @@ async function runView(job) {
         job.emit('log', { level: 'warn', message: 'Blocked page detected — trying another IP.' });
         continue;
       }
+      result.bytes = job.bytesUsed;
       return result;
     } catch (err) {
       const info = classifyError(err);
@@ -460,10 +485,14 @@ async function runView(job) {
       if (!info.retry) break;
     }
   }
-  if (lastBlockedResult) return lastBlockedResult; // every IP was blocked: still show what we saw
+  if (lastBlockedResult) {
+    // Every IP was blocked or failed: still show what we saw.
+    lastBlockedResult.bytes = job.bytesUsed;
+    return lastBlockedResult;
+  }
   const err = new Error(lastError ? lastError.message : 'Failed to load the page.');
   err.info = lastError;
   throw err;
 }
 
-module.exports = { runView, getBrowser, closeBrowser, classifyError, lookupExitIp, deviceOptions };
+module.exports = { runView, getBrowser, closeBrowser, classifyError, classifyBlock, lookupExitIp, deviceOptions };

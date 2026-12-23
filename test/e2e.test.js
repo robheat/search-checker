@@ -3,68 +3,30 @@
 // End-to-end: real Chromium -> app server -> mock Webshare proxy -> fake *.test sites.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn } = require('child_process');
 const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const { startMockWebshare } = require('./mock-webshare');
+const { startApp, mockLogin, tempDir } = require('./helpers');
 
 let proxy;
 let app;
 let base;
-const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'search-checker-test-'));
+const dataDir = tempDir();
 
 before(async () => {
   proxy = await startMockWebshare();
-  const port = 4000 + Math.floor(Math.random() * 2000);
-  base = `http://127.0.0.1:${port}`;
-  app = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: '127.0.0.1',
-      DATA_DIR: dataDir,
-      WEBSHARE_USERNAME: 'testuser',
-      WEBSHARE_PASSWORD: 'secret',
-      WEBSHARE_PROXY_HOST: '127.0.0.1',
-      WEBSHARE_PROXY_PORT: String(proxy.port),
-      WEBSHARE_API_KEY: '',
-      IP_LOOKUP_URLS: 'http://ip.test/json',
-      NAV_TIMEOUT_MS: '15000',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  app.stderr.on('data', (d) => process.stderr.write(d));
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 20000);
-    app.stdout.on('data', (d) => {
-      if (String(d).includes('running')) {
-        clearTimeout(t);
-        resolve();
-      }
-    });
-  });
+  app = await startApp({ dataDir, env: mockLogin(proxy) });
+  base = app.base;
 });
 
 after(async () => {
-  app.kill('SIGTERM');
+  await app.stop();
   await proxy.close();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
-const post = (p, body) =>
-  fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
-const get = (p) => fetch(base + p).then((r) => r.json());
-
-async function waitFor(id, ms = 60000) {
-  const t0 = Date.now();
-  for (;;) {
-    const job = await get(`/api/jobs/${id}`);
-    if (!['queued', 'running'].includes(job.status)) return job;
-    if (Date.now() - t0 > ms) throw new Error(`job ${id} timed out in ${job.phase}`);
-    await new Promise((r) => setTimeout(r, 250));
-  }
-}
+const post = (...args) => app.post(...args);
+const get = (...args) => app.get(...args);
+const waitFor = (...args) => app.waitFor(...args);
 
 test('status reports configured credentials without leaking the password', async () => {
   const s = await get('/api/status');

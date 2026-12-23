@@ -4,8 +4,8 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
-const { app: appConfig, getProxySettings, saveProxySettings, DEFAULT_PROXY } = require('./config');
-const { buildProxy, hasCredentials, fetchProxyConfig, maskUser } = require('./webshare');
+const { app: appConfig, getProxySettings, saveProxySettings, hasEnvLogin, DEFAULT_PROXY } = require('./config');
+const { buildProxy, hasCredentials, fetchProxyConfig, ensureCredentials, maskUser } = require('./webshare');
 const { COUNTRIES } = require('./countries');
 const { getBrowser, closeBrowser, classifyError, lookupExitIp } = require('./viewer');
 const jobs = require('./jobs');
@@ -54,16 +54,19 @@ function publicSettings() {
     stickyTemplate: s.stickyTemplate,
     defaults: DEFAULT_PROXY,
     planCountries: Array.isArray(s.planCountries) ? s.planCountries : [],
+    envLoginIgnored: Boolean(s.ignoreEnvLogin) && hasEnvLogin(),
   };
 }
 
-server.get('/api/status', (req, res) => {
+server.get('/api/status', asyncRoute(async (req, res) => {
+  const credentialsError = await ensureCredentials();
   res.json({
     settings: publicSettings(),
+    credentialsError,
     countries: COUNTRIES.map(({ code, name, locale }) => ({ code, name, locale })),
     limits: { maxConcurrent: appConfig.maxConcurrent, navTimeoutMs: appConfig.navTimeoutMs },
   });
-});
+}));
 
 server.post(
   '/api/settings',
@@ -87,6 +90,7 @@ server.post(
     }
     if (str(b.username)) patch.username = str(b.username);
     if (str(b.password)) patch.password = str(b.password); // blank = keep existing
+    else if (patch.username && !patch.password) patch.password = getProxySettings().password;
     if (b.host !== undefined) patch.host = str(b.host) || null;
     if (b.port !== undefined) {
       const port = parseInt(b.port, 10);
@@ -103,7 +107,10 @@ server.post(
     }
     if (b.clear === true) {
       Object.assign(patch, { apiKey: null, username: null, password: null, planCountries: null });
+      // We don't edit .env, so remember to stop using the login in it.
+      patch.ignoreEnvLogin = hasEnvLogin() || null;
     }
+    if (b.useEnvLogin === true) patch.ignoreEnvLogin = null;
     saveProxySettings(patch);
     res.json({ settings: publicSettings() });
   })
@@ -117,6 +124,8 @@ server.post(
     const t0 = Date.now();
     let context;
     try {
+      const credentialsError = await ensureCredentials();
+      if (credentialsError) return res.json({ ok: false, error: credentialsError, hint: '', raw: '' });
       const proxy = buildProxy({ country, mode: 'rotate' });
       delete proxy._session;
       const browser = await getBrowser();
@@ -157,9 +166,10 @@ const clampInt = (v, min, max, d) => {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d;
 };
 
-server.post('/api/views', (req, res) => {
+server.post('/api/views', asyncRoute(async (req, res) => {
+  const credentialsError = await ensureCredentials();
   if (!hasCredentials()) {
-    return res.status(400).json({ error: 'Add your Webshare credentials in Settings first.', code: 'NOT_CONFIGURED' });
+    return res.status(400).json({ error: credentialsError || 'Add your Webshare credentials in Settings first.', code: 'NOT_CONFIGURED' });
   }
   const b = req.body || {};
   let url;
@@ -188,7 +198,7 @@ server.post('/api/views', (req, res) => {
   };
   const created = countries.map((country) => jobs.createJob({ ...base, country }));
   res.status(201).json({ jobs: created.map((j) => j.summary()) });
-});
+}));
 
 server.get('/api/jobs', (req, res) => {
   res.json({ jobs: jobs.listJobs(clampInt(req.query.limit, 1, 500, 100)) });
@@ -323,7 +333,10 @@ function openBrowser(url) {
 const httpServer = server.listen(appConfig.port, appConfig.host, (err) => {
   if (err) return; // Express 5 passes listen errors here too; handled below.
   console.log(`\n  Search Checker is running →  ${appUrl}\n`);
-  if (!hasCredentials()) console.log('  No Webshare credentials yet — open the app and add them in Settings.\n');
+  ensureCredentials().then((error) => {
+    if (error) console.error(`  WEBSHARE_API_KEY: ${error}\n`);
+    else if (!hasCredentials()) console.log('  No Webshare credentials yet — open the app and add them in Settings.\n');
+  });
   if (appConfig.host === '0.0.0.0' && !appConfig.appPassword) {
     console.warn('  Warning: listening on all interfaces without APP_PASSWORD set.\n');
   }

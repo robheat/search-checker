@@ -78,9 +78,30 @@ function readSaved() {
 
 let saved = readSaved();
 
+// Login fetched with an API key that came from the environment. Kept in memory only.
+let fetchedLogin = null; // { apiKey, username, password, planCountries }
+
+const LOGIN_KEYS = ['apiKey', 'username', 'password'];
+
+/** True when .env / the environment holds a login (whether or not it is in use). */
+function hasEnvLogin() {
+  const env = envProxySettings();
+  return LOGIN_KEYS.some((k) => env[k]);
+}
+
 /** Effective proxy settings: defaults < env < saved (in-app) settings. */
 function getProxySettings() {
-  return { ...DEFAULT_PROXY, ...envProxySettings(), ...saved };
+  const env = envProxySettings();
+  // "Disconnect" has to stick even when the login lives in .env, which we never edit.
+  if (saved.ignoreEnvLogin) for (const k of LOGIN_KEYS) delete env[k];
+  const s = { ...DEFAULT_PROXY, ...env, ...saved };
+  // Username and password are used as a pair, never mixed with a half-configured login.
+  if (!(s.username && s.password) && fetchedLogin && fetchedLogin.apiKey === s.apiKey) Object.assign(s, fetchedLogin);
+  return s;
+}
+
+function setFetchedLogin(login) {
+  fetchedLogin = login;
 }
 
 function saveProxySettings(patch) {
@@ -95,4 +116,4 @@ function saveProxySettings(patch) {
   return getProxySettings();
 }
 
-module.exports = { app, DEFAULT_PROXY, getProxySettings, saveProxySettings };
+module.exports = { app, DEFAULT_PROXY, getProxySettings, saveProxySettings, setFetchedLogin, hasEnvLogin };

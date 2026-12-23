@@ -39,7 +39,7 @@ Open the app. On first run it asks for your Webshare credentials. You can give e
 - an **API key** (dashboard → *API* → *Keys*), which the app uses to fetch your proxy username and password automatically, or
 - your **proxy username and password** (dashboard → *Proxy* → *Residential*). Enter the base username, without `-rotate` or a country suffix.
 
-Click **Save & test**. The app connects through Webshare and shows the exit IP it got. You can also set credentials in `.env` (see `.env.example`).
+Click **Save & test**. The app connects through Webshare and shows the exit IP it got. You can also set credentials in `.env` (see `.env.example`), either an API key or a username and password. **Disconnect** in Settings stops using a login from `.env` without editing the file; **Use login from .env** turns it back on.
 
 ## How proxy usernames are built
 

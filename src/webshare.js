@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { getProxySettings } = require('./config');
+const { getProxySettings, setFetchedLogin } = require('./config');
 
 const API_BASE = (process.env.WEBSHARE_API_BASE || 'https://proxy.webshare.io/api/v2').replace(/\/+$/, '');
 
@@ -99,9 +99,41 @@ async function fetchProxyConfig(apiKey) {
   };
 }
 
+const LOGIN_RETRY_MS = 30_000;
+let loginFetch = null; // in-flight request, shared by concurrent callers
+let lastFailure = null; // { apiKey, at, message }
+
+/**
+ * If only an API key is configured (e.g. WEBSHARE_API_KEY in .env), use it to fetch the
+ * proxy login. Never throws: returns an error message, or null when there is nothing to report.
+ */
+async function ensureCredentials() {
+  const { apiKey, ...s } = getProxySettings();
+  if (hasCredentials(s) || !apiKey) return null;
+  if (lastFailure && lastFailure.apiKey === apiKey && Date.now() - lastFailure.at < LOGIN_RETRY_MS) return lastFailure.message;
+  if (!loginFetch) {
+    loginFetch = fetchProxyConfig(apiKey)
+      .then((cfg) => {
+        if (!cfg.username || !cfg.password) throw new Error('Webshare accepted the API key but returned no proxy username/password.');
+        setFetchedLogin({ apiKey, username: cfg.username, password: cfg.password, planCountries: cfg.countries });
+        lastFailure = null;
+        return null;
+      })
+      .catch((err) => {
+        const message = err.status || /^Webshare/.test(err.message) ? err.message : `Could not reach the Webshare API (${err.message}).`;
+        lastFailure = { apiKey, at: Date.now(), message };
+        return message;
+      })
+      .finally(() => {
+        loginFetch = null;
+      });
+  }
+  return loginFetch;
+}
+
 function maskUser(u = '') {
   if (u.length <= 4) return u ? `${u[0]}***` : '';
   return `${u.slice(0, 3)}…${u.slice(-2)}`;
 }
 
-module.exports = { renderTemplate, buildProxy, hasCredentials, fetchProxyConfig, newSessionId, maskUser, API_BASE };
+module.exports = { renderTemplate, buildProxy, hasCredentials, fetchProxyConfig, ensureCredentials, newSessionId, maskUser, API_BASE };

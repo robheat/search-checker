@@ -29,6 +29,8 @@ class Job {
     this.attempt = 0;
     this.maxAttempts = 0;
     this.cancelled = false;
+    this.deleted = false;
+    this.bytesUsed = 0; // proxy bandwidth across all attempts
     this.dir = path.join(RESULTS_DIR, this.id);
     this._listeners = new Set();
     this._cancelHooks = new Set();
@@ -64,6 +66,7 @@ class Job {
   }
 
   onCancel(fn) {
+    if (this.cancelled) return void fn();
     this._cancelHooks.add(fn);
   }
 
@@ -101,7 +104,7 @@ class Job {
       title: r ? r.title : '',
       finalUrl: r ? r.finalUrl : '',
       blocked: r ? r.blocked : null,
-      bytes: r ? r.bytes : null,
+      bytes: r ? r.bytes : this.bytesUsed || null,
       totalMs: r ? r.timings.totalMs : null,
       hasScreenshot: Boolean(r),
       error: this.error,
@@ -129,12 +132,16 @@ function persist(job) {
   }
 }
 
+function removeFiles(job) {
+  fs.rm(job.dir, { recursive: true, force: true }, () => {});
+}
+
 function prune() {
   while (jobs.size > app.maxHistory) {
     const [oldestId, oldest] = jobs.entries().next().value;
     if (oldest.status === 'running' || oldest.status === 'queued') break;
     jobs.delete(oldestId);
-    fs.rm(oldest.dir, { recursive: true, force: true }, () => {});
+    removeFiles(oldest);
   }
 }
 
@@ -142,7 +149,9 @@ function finish(job, status) {
   job.status = status;
   job.finishedAt = new Date().toISOString();
   job.emit('end', { status });
-  persist(job);
+  // A view deleted mid-run may have written files since; don't let it come back on restart.
+  if (job.deleted) removeFiles(job);
+  else persist(job);
   job._listeners.clear();
   job._cancelHooks.clear();
 }
@@ -206,9 +215,10 @@ function listJobs(limit = 50) {
 function deleteJob(id) {
   const job = jobs.get(id);
   if (!job) return false;
-  job.cancel();
+  job.deleted = true;
+  job.cancel(); // a running view removes its files again once it has stopped
   jobs.delete(id);
-  fs.rm(job.dir, { recursive: true, force: true }, () => {});
+  removeFiles(job);
   return true;
 }
 
@@ -248,6 +258,7 @@ function restore() {
       previewUrl: data.previewUrl,
       attempt: data.attempt,
       maxAttempts: data.maxAttempts,
+      bytesUsed: data.bytes || 0,
       events: data.events || [],
     });
     job.dir = path.join(RESULTS_DIR, job.id);
